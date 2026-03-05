@@ -1,0 +1,17 @@
+.env
+venv/
+.venv/
+.env.*
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+evaluation_sample_predictions.csv
+models/*.joblib
+models/*.pkl
+*.db
+*.sqlite3
+fraud_logs.db
+__pycache__/
+*.py[cod]
+*$py.class
