@@ -1,17 +1,17 @@
-from fastapi import FastAPI, HTTPException, Security, Depends
+from fastapi import FastAPI, HTTPException, Security, Depends, Request, BackgroundTasks
 from fastapi.security.api_key import APIKeyHeader
 from pydantic import BaseModel
 import pandas as pd
 import numpy as np
 import joblib
-import hashlib
 from pathlib import Path
 import os
 import sys
-import redis
+import redis.asyncio as redis
 import json
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, Session
+import time
+from contextlib import asynccontextmanager
+from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from api.models_db import Base, FraudEvaluation
 from dotenv import load_dotenv
 from src.features.FE import FeatureEngineeringPipeline
@@ -21,10 +21,9 @@ load_dotenv()
 API_KEY_NAME = os.getenv("API_KEY_NAME")
 API_KEY_VALUE = os.getenv("API_KEY_VALUE") 
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-engine = create_engine(DATABASE_URL)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base.metadata.create_all(bind=engine)
+DATABASE_URL = os.environ["DATABASE_URL"]
+engine = create_async_engine(DATABASE_URL, echo=False)
+AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=True)
 
@@ -36,12 +35,6 @@ def verify_api_key(api_key: str = Security(api_key_header)):
 BASE_DIR = Path(__file__).resolve().parent.parent
 MODEL_PATH = BASE_DIR / 'models' / 'lgbm_fraud_model.joblib'
 PIPELINE_PATH = BASE_DIR / 'models' / 'fe_pipeline_state.joblib'
-
-app = FastAPI(
-    title='Fraud Scoring API',
-    description='Motor de Inferencia de Riesgo Crediticio',
-    version="0.5.0"
-)
 
 try:
     print("Cargando modelo y pipeline desde:", MODEL_PATH, PIPELINE_PATH)
@@ -68,58 +61,107 @@ REDIS_HOST = os.getenv("REDIS_HOST", "redis")
 REDIS_PORT = int(os.getenv("REDIS_PORT", 6379))
 redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0, decode_responses=True)
 
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+
+app = FastAPI(
+    title='Fraud Scoring API',
+    description='Motor de Inferencia Async con Feature Store',
+    version="1.0.0",
+    lifespan=lifespan
+)
+
 class LoanRequest(BaseModel):
     client_id: str
     data: dict
 
-def get_db():
-    db = SessionLocal()
-    try:
+async def get_db():
+    async with AsyncSessionLocal() as db:
         yield db
-    finally:
-        db.close()
-        
-def sanitize_pii(data_dict: dict) -> dict:
-    safe_data = data_dict.copy()
-    pii_fields = ['email', 'phone_number', 'client_name', 'ip_address']
-    
-    for field in pii_fields:
-        if field in safe_data and safe_data[field] is not None:
-            hashed_val = hashlib.sha256(str(safe_data[field]).encode('utf-8')).hexdigest()
-            safe_data[field] = f"REDACTED_{hashed_val[:8]}"
-            
-    return safe_data
 
 @app.get("/health")
 def health_check():
     return {"status": "ok", "model": "LightGBM Fraud Predictor"}
 
+
+async def save_evaluation_to_db(db: AsyncSession, evaluation: FraudEvaluation):
+    db.add(evaluation)
+    await db.commit()
+
+
 @app.post("/score", dependencies=[Depends(verify_api_key)])
-def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
+async def score_fraud(request: LoanRequest, background_tasks: BackgroundTasks, db: AsyncSession = Depends(get_db)):
     try:
         df_new = pd.DataFrame([request.data])
         
         for col in df_new.columns:
             if isinstance(df_new[col].iloc[0], (dict, list)):
                 df_new[col] = str(df_new[col].iloc[0])
+
+
+        
+        # Regla A: Blacklist de Dominios de Email Temporales
+        temp_domains = {'yopmail.com', 'tempmail.com', '10minutemail.com', 'guerrillamail.com', 'mailinator.com', 'throwawaymail.com'}
+        if 'email' in df_new.columns:
+            email_val = str(df_new['email'].iloc[0]).lower()
+            domain = email_val.split('@')[1] if '@' in email_val else ''
+            if domain in temp_domains:
+                return {
+                    "client_id": request.client_id,
+                    "fraud_probability": 1.0,
+                    "is_fraud_flag": True,
+                    "risk_band": "Rejected (Hard Rule: Blacklisted Temp Email)",
+                    "status": "success"
+                }
+
+        cached_history = await redis_client.get(f"client:{request.client_id}")
+        history_data = json.loads(cached_history) if cached_history else {}
+
+        # Regla B: Abuso de Dispositivo
+        if history_data.get('device_repeat_count', 0) > 2:
+            return {
+                "client_id": request.client_id,
+                "fraud_probability": 1.0,
+                "is_fraud_flag": True,
+                "risk_band": "Rejected (Hard Rule: Device Velocity Abuse)",
+                "status": "success"
+            }
+            
+        # Regla C: Historial de Default cronico
+        if history_data.get('pay_max_days', -1) > 90:
+            return {
+                "client_id": request.client_id,
+                "fraud_probability": 1.0,
+                "is_fraud_flag": True,
+                "risk_band": "Rejected (Hard Rule: Chronic Defaulter)",
+                "status": "success"
+            }
+
+
+
         if 'email' in df_new.columns:
             df_new['email_domain'] = df_new['email'].apply(lambda x: x.split('@')[1] if isinstance(x, str) and '@' in x else 'unknown')
         else:
             df_new['email_domain'] = 'unknown'
-
 
         if 'device_id' in df_new.columns and 'ip_address' in df_new.columns:
             df_new['uid_digital'] = df_new['device_id'].astype(str) + '_' + df_new['ip_address'].astype(str)
         else:
             df_new['uid_digital'] = 'unknown_unknown'
 
-
+        # C. Ratios estáticos
         inc = pd.to_numeric(df_new.get('user_snapshot_gt_personal_monthly_household_income', 0), errors='coerce').fillna(0)
         exp = pd.to_numeric(df_new.get('user_snapshot_gt_personal_monthly_household_expenses', 0), errors='coerce').fillna(0)
         df_new['ratio_income_expenses'] = inc / (exp + 1)
 
         cols_snap = [c for c in df_new.columns if 'user_snapshot' in c]
         df_new['snapshot_null_count'] = df_new[cols_snap].isnull().sum(axis=1)
+
+
+
 
         redis_cols = [
             'payments_aggregated_avg_paid_in_days', 'pay_min_days', 'pay_max_days',
@@ -128,14 +170,13 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
             'device_repeat_count', 'ip_repeat_count'
         ]
         
-        cached_history = redis_client.get(f"client:{request.client_id}")
-        if cached_history:
-            history_data = json.loads(cached_history)
+        if history_data:
             for c in redis_cols:
                 df_new[c] = history_data.get(c, -1)
         else:
             for c in redis_cols:
                 df_new[c] = -1
+
 
         if 'history_mean_amount' in df_new.columns:
             hist_amt = df_new['history_mean_amount'].replace(-1, np.nan)
@@ -145,6 +186,7 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
             df_new['ratio_hist_amount_income'] = -1
 
         df_new['city_domain_comb'] = df_new.get('city', pd.Series(['unknown'])).astype(str) + '_' + df_new['email_domain'].astype(str)
+
 
         if config.get('comb_pairs'):
             for col1, col2 in config['comb_pairs']:
@@ -174,7 +216,6 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
             else:
                 df_new['anomaly_score'] = 0
 
-
         training_dtypes = pipeline_state['training_dtypes']
         expected_cols = training_dtypes.index.tolist()
         
@@ -188,7 +229,6 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
         df_new = df_new[expected_cols]
         df_new = df_new.astype(training_dtypes)
         
-
         fraud_probability = model.predict_proba(df_new)[0][1]
         optimal_threshold = 0.28 
         is_fraud_flag = bool(fraud_probability >= optimal_threshold)
@@ -199,9 +239,8 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
             is_fraud_flag=is_fraud_flag,
             risk_band="High" if is_fraud_flag else "Low"
         )
-        db.add(new_evaluation)
-        db.commit()
-        db.refresh(new_evaluation)
+        background_tasks.add_task(save_evaluation_to_db, db, new_evaluation)
+        
         return {
             "client_id": request.client_id,
             "fraud_probability": float(fraud_probability),
@@ -214,3 +253,13 @@ def score_fraud(request: LoanRequest, db: Session = Depends(get_db)):
         import traceback
         traceback.print_exc() 
         raise HTTPException(status_code=500, detail=str(e))
+    
+    
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    start_time = time.time()
+    response = await call_next(request)
+    duration = time.time() - start_time
+    response.headers["X-Process-Time"] = str(duration)
+    print(f"{request.method} {request.url} completed in {duration:.4f} seconds with status {response.status_code}")
+    return response

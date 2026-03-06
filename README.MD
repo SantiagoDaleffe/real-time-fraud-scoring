@@ -6,10 +6,11 @@ Este repositorio contiene un sistema End-to-End para la detección de fraude en 
 
 El sistema está diseñado para operar con baja latencia en entornos productivos, separando la lógica de Data Science del entorno de inferencia (Servicio Online).
 
-- **Motor de Inferencia (FastAPI)**: API RESTful que recibe las solicitudes, aplica Hard Rules de negocio y ejecuta el modelo predictivo.
+- **Motor de Inferencia (FastAPI)**: API RESTful asincrónica que recibe solicitudes, filtra mediante Hard Rules Zero-Trust, ejecuta el modelo y utiliza Background Tasks para escritura en base de datos sin impacto en la latencia. Incluye Middleware para monitoreo de tiempos de respuesta.
 - **Feature Store (Redis)**: Base de datos en memoria (Key-Value) que almacena el historial de pagos y métricas de Device Fingerprinting pre-calculadas para proveer contexto al modelo en milisegundos.
 - **Base de Datos Operativa (PostgreSQL)**: Almacenamiento transaccional de cada evaluación realizada (score, flag de fraude, metadata) para futuro reentrenamiento y monitoreo.
 - **Orquestación (Docker)**: Todo el entorno de inferencia está contenerizado y manejado vía docker-compose.
+- **Model Tracking (MLflow)**: Servidor de tracking integrado en la flota de contenedores para gestionar el ciclo de vida del modelo, versionado y registro de experimentos.
 
 ## Estructura del Proyecto
 
